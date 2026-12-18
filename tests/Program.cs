@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Sufficit.Asterisk.IO;
@@ -126,4 +127,96 @@ await using (var server = new FakeAmi())
     var next = await provider.ConnectAsync(false, deadline.Token);
     Check(!ReferenceEquals(old, next) && next.IsAuthenticated, "provider replaces ended generation and authenticates");
 }
+var previousFactory = ManagerLogger.LoggerFactory;
+var log = new ReconnectorLog();
+using var factory = LoggerFactory.Create(b => b.SetMinimumLevel(LogLevel.Debug).AddProvider(log));
+ManagerLogger.LoggerFactory = factory;
+try
+{
+    foreach (var (closeFirst, keepAlive) in new[] { (false, false), (true, false), (false, true), (true, true) })
+    {
+        log.Clear();
+        await using var server = new FakeAmi { CloseOnLogoff = closeFirst };
+        var settings = new ManagerConnectionParameters
+        {
+            Address = "127.0.0.1", Port = (uint)server.Port, Username = "test", Password = "test",
+            UseMD5Authentication = false, OldVersion = false, KeepAlive = keepAlive
+        };
+        using var connection = new ManagerConnection(settings);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var ended = new TaskCompletionSource<DisconnectEventArgs>(TaskCreationOptions.RunContinuationsAsynchronously);
+        connection.OnDisconnected += (_, e) => ended.TrySetResult(e);
+        await connection.Login(deadline.Token);
+        try { await connection.LogOff(deadline.Token); }
+        catch (NotConnectedException) when (closeFirst) { } // EOF can fail the pending Logoff response.
+        var notification = await ended.Task.WaitAsync(deadline.Token);
+        Check(!log.HasWarnings && log.Contains(LogLevel.Debug, "logoff"),
+            $"requested logoff is debug only (peer closes first: {closeFirst}, keepalive: {keepAlive})");
+        Check(notification.IsPermanent && !log.Contains(LogLevel.Information, "Starting new reconnection"),
+            "logoff ends the session without scheduling a reconnect");
+
+        if (closeFirst || keepAlive) continue;
+        await using var next = new FakeAmi();
+        settings.Port = (uint)next.Port;
+        await connection.Login(deadline.Token);
+        next.ClosePeer();
+        await Until(() => log.HasWarnings);
+        Check(log.Contains(LogLevel.Warning, "Failure count for this instance: 1.") &&
+              log.Contains(LogLevel.Warning, "NOTRECEIVING"),
+            "unexpected EOF after a new login is the first failure even with KeepAlive disabled");
+    }
+
+    log.Clear();
+    await using (var server = new FakeAmi())
+    {
+        var config = new AMIProviderOptions
+        {
+            Address = "127.0.0.1", Port = (uint)server.Port, Username = "test", Password = "test",
+            UseMD5Authentication = false, OldVersion = false
+        };
+        using var provider = new AsteriskManagerProvider(Microsoft.Extensions.Options.Options.Create(config),
+            factory.CreateLogger<AsteriskManagerProvider>());
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        await provider.ConnectAsync(false, deadline.Token);
+        await provider.DisconnectAsync(deadline.Token);
+        Check(!log.HasWarnings, "provider disconnect does not report an AMI loss");
+    }
+
+    log.Clear();
+    var received = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+    await using (var server = new FakeAmi { HoldLogoff = received })
+    await using (var replacement = new FakeAmi())
+    {
+        var settings = new ManagerConnectionParameters
+        {
+            Address = "127.0.0.1", Port = (uint)server.Port, Username = "test", Password = "test",
+            UseMD5Authentication = false, OldVersion = false, KeepAlive = true, ReconnectIntervalFast = 10
+        };
+        using var connection = new ManagerConnection(settings);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        await connection.Login(deadline.Token);
+        using var request = new CancellationTokenSource();
+        var pending = connection.LogOff(request.Token);
+        await received.Task.WaitAsync(deadline.Token);
+        request.Cancel();
+        try { await pending.WaitAsync(deadline.Token); }
+        catch (OperationCanceledException) when (pending.IsCanceled) { }
+        Check(pending.IsCanceled, "interrupted logoff propagates to the caller");
+        settings.Port = (uint)replacement.Port;
+        server.ClosePeer();
+        await Until(() => log.Contains(LogLevel.Information, "Reconnect successful"));
+        Check(connection.IsAuthenticated && log.Contains(LogLevel.Warning, "NOTRECEIVING"),
+            "a later real loss still warns and reconnects");
+    }
+
+    log.Clear();
+    await using var limitedServer = new FakeAmi();
+    using var limited = new ManagerConnection(Options(limitedServer.Port));
+    using var limitDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+    await limited.Login(limitDeadline.Token);
+    await limitedServer.Send(new string('x', 129));
+    await Until(() => log.Contains(LogLevel.Warning, "ReceiveLimitExceeded"));
+    Check(limited.RequiresReplacement, "permanent receive limit failures still warn");
+}
+finally { ManagerLogger.LoggerFactory = previousFactory; }
 Console.WriteLine($"PASS {passed} checks");

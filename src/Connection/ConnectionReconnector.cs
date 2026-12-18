@@ -22,7 +22,7 @@ namespace Sufficit.Asterisk.Manager.Connection
         private bool _isReconnecting = false;
 
         /// <summary>
-        /// Tracks the number of disconnections that have occurred.
+        /// Tracks unexpected disconnections for this instance.
         /// </summary>
         /// <remarks>This field is used internally to maintain a count of disconnection events. It is not
         /// intended for direct access or modification by external code.</remarks>
@@ -75,17 +75,18 @@ namespace Sufficit.Asterisk.Manager.Connection
                 return;
             }
 
-            _logger.LogWarning("ConnectionReconnector.HandleDisconnected called - sender: {Sender}, cause: {Cause}, permanent: {IsPermanent}", 
-                sender?.GetType().Name ?? "null", e.Cause, e.IsPermanent);
-            
+            _livenessMonitor.Stop();
+
+            // Permanent failures (e.g. receive limits) still need to be reported.
+            if (ConnectionAuthenticator.IsRequestedLogoff(e))
+            {
+                _logger.LogDebug("AMI session closed: {Cause}", e.Cause);
+                return;
+            }
+
             var totalFailures = Interlocked.Increment(ref _disconnectionCounter);
             _logger.LogWarning("Connection lost! Failure count for this instance: {TotalFailures}. Cause: {Cause}. Permanent: {IsPermanent}", totalFailures, e.Cause, e.IsPermanent);
 
-            // É importante parar o monitor de liveness assim que a desconexão ocorre.
-            _livenessMonitor.Stop();
-
-            // Só tenta reconectar se a opção KeepAlive estiver ativa e
-            // a desconexão não for intencional (ex: LogOff ou Dispose).
             if (!_parameters.KeepAlive || e.IsPermanent)
             {
                 _logger.LogInformation("Reconnection will not be attempted. (KeepAlive: {KeepAlive}, IsPermanent: {IsPermanent})", _parameters.KeepAlive, e.IsPermanent);

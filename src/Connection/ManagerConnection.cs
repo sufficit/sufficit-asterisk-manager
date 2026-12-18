@@ -50,6 +50,7 @@ namespace Sufficit.Asterisk.Manager.Connection
         #region Properties
 
         public bool IsAuthenticated => _authenticator.IsAuthenticated;
+        internal override bool IsLoggingOff => _authenticator.IsLoggingOff;
         public Encoding SocketEncoding => _parameters.SocketEncoding;
 
         /// <summary>

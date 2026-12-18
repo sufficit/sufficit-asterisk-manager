@@ -174,6 +174,8 @@ namespace Sufficit.Asterisk.Manager
         /// </summary>
         private void HandleConnectionDisconnected(object? sender, Connection.DisconnectEventArgs e)
         {
+            if (ConnectionAuthenticator.IsRequestedLogoff(e)) return;
+
             var address = Options.Address;
             var port = Options.Port;
             var username = Options.Username;

@@ -291,6 +291,8 @@ namespace Sufficit.Asterisk.Manager.Connection
             }
         }
 
+        internal virtual bool IsLoggingOff => false;
+
         private void OnSocketDisconnected(object? sender, AGISocketReason e)
         {
             if (_socket?.ReceiveLimitExceeded == true) { FailReceiveLimit(); return; }
@@ -298,6 +300,13 @@ namespace Sufficit.Asterisk.Manager.Connection
             
             if (_socket != null)
                 _socket.OnDisconnected -= OnSocketDisconnected;
+
+            // Capture the intent before failing pending actions can resume the Logoff caller.
+            if (IsLoggingOff && e is AGISocketReason.NOTRECEIVING or AGISocketReason.DISPOSED or AGISocketReason.CANCELLED)
+            {
+                Disconnect(ConnectionAuthenticator.LogoffCause, isPermanent: true);
+                return;
+            }
 
             // Determine if this disconnection should be considered permanent
             // based on the socket reason and current configuration

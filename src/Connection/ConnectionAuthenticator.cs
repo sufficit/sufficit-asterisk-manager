@@ -21,6 +21,12 @@ namespace Sufficit.Asterisk.Manager.Connection
         private readonly IAMISocketManager _lifecycleManager;
         private readonly IActionDispatcher _actionDispatcher;
         private TaskCompletionSource<bool>? _loginTcs;
+        private int _pendingLogoffs;
+
+        internal const string LogoffCause = "User requested logoff";
+        internal bool IsLoggingOff => Volatile.Read(ref _pendingLogoffs) > 0;
+        internal static bool IsRequestedLogoff(DisconnectEventArgs args)
+            => args.IsPermanent && args.Cause == LogoffCause;
 
         public bool IsAuthenticated { get; private set; }
         public Func<ValueTask>? OnAuthenticated { get; set; }
@@ -111,8 +117,18 @@ namespace Sufficit.Asterisk.Manager.Connection
         public async Task LogOff(CancellationToken cancellationToken)
         {
             if (!IsAuthenticated) return;
-            await _actionDispatcher.SendActionAsync<ManagerResponseEvent>(new LogoffAction(), cancellationToken);
-            _lifecycleManager.Disconnect("User requested logoff", isPermanent: true);
+            cancellationToken.ThrowIfCancellationRequested();
+            // Asterisk can close the socket before the Logoff response is dispatched.
+            Interlocked.Increment(ref _pendingLogoffs);
+            try
+            {
+                await _actionDispatcher.SendActionAsync<ManagerResponseEvent>(new LogoffAction(), cancellationToken);
+                _lifecycleManager.Disconnect(LogoffCause, isPermanent: true);
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _pendingLogoffs);
+            }
         }
 
         public void Dispose()

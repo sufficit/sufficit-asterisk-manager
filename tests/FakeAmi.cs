@@ -11,6 +11,9 @@ internal sealed class FakeAmi : IAsyncDisposable
     private StreamWriter? _writer;
     private TcpClient? _peer;
     public bool IgnorePing { get; set; }
+    public bool CloseOnLogoff { get; init; }
+    public TaskCompletionSource<bool>? HoldLogoff { get; init; }
+    public void ClosePeer() => _peer!.Close();
     public TaskCompletionSource<bool> PingReceived { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
     public FakeAmi() { _listener.Start(); _run = Run(); }
@@ -39,6 +42,11 @@ internal sealed class FakeAmi : IAsyncDisposable
                 }
                 if (packet.TryGetValue("Action", out var action))
                 {
+                    if (action.Equals("Logoff", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (CloseOnLogoff) { ClosePeer(); return; }
+                        if (HoldLogoff != null) { HoldLogoff.TrySetResult(true); packet.Clear(); continue; }
+                    }
                     if (action.Equals("Ping", StringComparison.OrdinalIgnoreCase))
                     {
                         PingReceived.TrySetResult(true);
